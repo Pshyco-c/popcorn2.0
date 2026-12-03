@@ -400,15 +400,121 @@ function concatChunks(chunks, limit) {
   return out;
 }
 
-async function probeStream(streamUrl) {
-  const headerCandidates = [
-    { Referer: VIDLY_REFERER },
-    { Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER },
-    {},
-  ];
-  let lastStatus = 0;
+function extractCustomHeaders(rawHeaders) {
+  const out = {};
+  if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof k === "string" && typeof v === "string" && k.trim()) {
+      out[k.trim()] = v;
+    }
+  }
+  return out;
+}
 
-  for (const hdr of headerCandidates) {
+function buildProbeHeaderCandidates(rawHeaders) {
+  const custom = extractCustomHeaders(rawHeaders);
+  const hasCustom = Object.keys(custom).length > 0;
+  const hasReferer = Object.keys(custom).some((k) => k.toLowerCase() === "referer");
+
+  const rawCandidates = [];
+  if (hasCustom) {
+    rawCandidates.push(custom);
+    if (!hasReferer) {
+      rawCandidates.push({ ...custom, Referer: VIDLY_REFERER });
+    }
+  }
+  rawCandidates.push({ Referer: VIDLY_REFERER });
+  rawCandidates.push({ Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER });
+  rawCandidates.push({});
+
+  const candidates = [];
+  const seen = new Set();
+  for (const cand of rawCandidates) {
+    const key = JSON.stringify(cand);
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(cand);
+    }
+  }
+
+  const bestHeaders = hasCustom ? custom : { Referer: VIDLY_REFERER };
+  return { candidates, bestHeaders };
+}
+
+async function inspectProbeResponse(resp, fallbackUrl, fetchFullPlaylist, viaRelay, headers) {
+  const rawFinalUrl = (viaRelay ? resp.headers.get("X-Final-Url") : "") || (!viaRelay ? resp.url : "") || fallbackUrl;
+  let finalUrl = fallbackUrl;
+  try {
+    finalUrl = new URL(rawFinalUrl, fallbackUrl).toString();
+  } catch {
+    finalUrl = fallbackUrl;
+  }
+
+  const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
+  const pathname = new URL(finalUrl).pathname.toLowerCase();
+  const isBinaryCandidate =
+    ct.includes("video/") ||
+    ct.includes("application/octet-stream") ||
+    ct.includes("binary/octet-stream") ||
+    /\.(mp4|mkv|webm)$/i.test(pathname);
+
+  const inspected = await readProbeBody(resp, isBinaryCandidate);
+
+  if (inspected.kind === "hls") {
+    let playlistText = inspected.playlistText;
+    if (inspected.truncated && typeof fetchFullPlaylist === "function") {
+      try {
+        const fullResp = await fetchFullPlaylist();
+        if (fullResp.ok) {
+          const fullText = await fullResp.text();
+          if (fullText.trimStart().startsWith("#EXTM3U")) {
+            playlistText = fullText;
+          }
+        } else {
+          await fullResp.body?.cancel();
+        }
+      } catch {
+        // Keep initial prefix playlist if full re-fetch fails
+      }
+    }
+    return {
+      ok: true,
+      status: resp.status,
+      headers,
+      viaRelay,
+      media: "hls",
+      playlistText,
+      baseUrl: finalUrl,
+    };
+  }
+
+  if (inspected.kind === "mp4") {
+    return {
+      ok: true,
+      status: resp.status,
+      headers,
+      viaRelay,
+      media: "mp4",
+      playlistText: null,
+      baseUrl: finalUrl,
+    };
+  }
+
+  return null;
+}
+
+async function probeStream(streamObj, env) {
+  const streamUrl = typeof streamObj === "string" ? streamObj : streamObj?.url;
+  const { candidates, bestHeaders } = buildProbeHeaderCandidates(
+    typeof streamObj === "object" && streamObj ? streamObj.headers : null
+  );
+
+  let lastStatus = 0;
+  let all403 = candidates.length > 0;
+
+  for (const hdr of candidates) {
     try {
       const resp = await fetch(streamUrl, {
         headers: {
@@ -420,72 +526,73 @@ async function probeStream(streamUrl) {
         redirect: "follow",
       });
       lastStatus = resp.status;
+      if (resp.status !== 403) all403 = false;
 
       if (!resp.ok && resp.status !== 206) {
         await resp.body?.cancel();
         continue;
       }
 
-      const finalUrl = resp.url || streamUrl;
-      const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
-      const pathname = new URL(finalUrl).pathname.toLowerCase();
-      const isBinaryCandidate =
-        ct.includes("video/") ||
-        ct.includes("application/octet-stream") ||
-        ct.includes("binary/octet-stream") ||
-        /\.(mp4|mkv|webm)$/i.test(pathname);
+      const result = await inspectProbeResponse(
+        resp,
+        streamUrl,
+        () =>
+          fetch(streamUrl, {
+            headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdr },
+            redirect: "follow",
+          }),
+        false,
+        hdr
+      );
+      if (result) return result;
+    } catch {
+      all403 = false;
+      continue;
+    }
+  }
 
-      const inspected = await readProbeBody(resp, isBinaryCandidate);
+  // Relay Media Fallback when all direct Worker candidates return 403
+  const extractorUrl = (env?.EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
+  const relaySecret = (env?.RELAY_SECRET || "").trim();
 
-      if (inspected.kind === "hls") {
-        let playlistText = inspected.playlistText;
-        if (inspected.truncated) {
-          try {
-            const fullResp = await fetch(streamUrl, {
-              headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdr },
+  if (all403 && extractorUrl && relaySecret) {
+    const proxyEndpoint = `${extractorUrl}/proxy?url=${encodeURIComponent(streamUrl)}`;
+    const relayHeaders = {
+      "X-Relay-Secret": relaySecret,
+      "X-Upstream-Headers": JSON.stringify(bestHeaders),
+    };
+    try {
+      const relayResp = await fetch(proxyEndpoint, {
+        headers: { ...relayHeaders, Range: "bytes=0-2047" },
+        redirect: "follow",
+      });
+      lastStatus = relayResp.status;
+
+      if (relayResp.ok || relayResp.status === 206) {
+        const result = await inspectProbeResponse(
+          relayResp,
+          streamUrl,
+          () =>
+            fetch(proxyEndpoint, {
+              headers: relayHeaders,
               redirect: "follow",
-            });
-            if (fullResp.ok) {
-              const fullText = await fullResp.text();
-              if (fullText.trimStart().startsWith("#EXTM3U")) {
-                playlistText = fullText;
-              }
-            } else {
-              await fullResp.body?.cancel();
-            }
-          } catch {
-            // Keep initial prefix playlist if full re-fetch fails
-          }
-        }
-        return {
-          ok: true,
-          status: resp.status,
-          headers: hdr,
-          media: "hls",
-          playlistText,
-          baseUrl: finalUrl,
-        };
-      }
-
-      if (inspected.kind === "mp4") {
-        return {
-          ok: true,
-          status: resp.status,
-          headers: hdr,
-          media: "mp4",
-          playlistText: null,
-          baseUrl: finalUrl,
-        };
+            }),
+          true,
+          bestHeaders
+        );
+        if (result) return result;
+      } else {
+        await relayResp.body?.cancel();
       }
     } catch {
-      continue;
+      // Keep lastStatus from prior attempts
     }
   }
 
   return { ok: false, status: lastStatus };
 }
 
-async function parseMasterVariants(text, masterUrl, headers, exp, env) {
+async function parseMasterVariants(text, masterUrl, headers, viaRelay, exp, env) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const variants = [];
   const seen = new Set();
@@ -514,7 +621,10 @@ async function parseMasterVariants(text, masterUrl, headers, exp, env) {
       if (isSafePublicHttpUrl(fullUrl) && !seen.has(fullUrl)) {
         seen.add(fullUrl);
         const label = height ? `${height}p` : bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : "Stream";
-        const tok = await encryptToken({ u: fullUrl, h: headers, e: exp }, env);
+        const tok = await encryptToken(
+          { u: fullUrl, h: headers, r: viaRelay ? 1 : 0, e: exp },
+          env
+        );
         variants.push({ label, width, height, bandwidth, stream: `/api/media?t=${tok}` });
       }
     }
@@ -535,14 +645,25 @@ async function formatPlayableSources(rawStreams, exp, env) {
       continue;
     }
 
-    const probe = await probeStream(src.url);
+    const probe = await probeStream(src, env);
     probeStatuses.push(probe.ok ? probe.status || 200 : probe.status ?? 0);
     if (!probe.ok) continue;
 
-    const tok = await encryptToken({ u: src.url, h: probe.headers, e: exp }, env);
+    const viaRelay = Boolean(probe.viaRelay);
+    const tok = await encryptToken(
+      { u: src.url, h: probe.headers, r: viaRelay ? 1 : 0, e: exp },
+      env
+    );
     const variants =
       probe.media === "hls" && probe.playlistText
-        ? await parseMasterVariants(probe.playlistText, probe.baseUrl, probe.headers, exp, env)
+        ? await parseMasterVariants(
+            probe.playlistText,
+            probe.baseUrl,
+            probe.headers,
+            viaRelay,
+            exp,
+            env
+          )
         : [];
 
     const subtitles = [];
@@ -850,9 +971,10 @@ async function handleExtract(request, url, env, ctx, cors) {
 }
 
 // ---------- M3U8 Rewriter ----------
-async function rewriteM3u8(text, baseUrl, headers, exp, env) {
+async function rewriteM3u8(text, baseUrl, headers, viaRelay, exp, env) {
   const lines = text.split(/\r?\n/);
   const out = [];
+  const relayFlag = viaRelay ? 1 : 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -868,7 +990,10 @@ async function rewriteM3u8(text, baseUrl, headers, exp, env) {
         for (const m of matches) {
           const absUrl = new URL(m[1], baseUrl).toString();
           if (isSafePublicHttpUrl(absUrl)) {
-            const tok = await encryptToken({ u: absUrl, h: headers, e: exp }, env);
+            const tok = await encryptToken(
+              { u: absUrl, h: headers, r: relayFlag, e: exp },
+              env
+            );
             rewrittenLine = rewrittenLine.replace(m[0], `URI="/api/media?t=${tok}"`);
           }
         }
@@ -881,7 +1006,7 @@ async function rewriteM3u8(text, baseUrl, headers, exp, env) {
 
     const absUrl = new URL(trimmed, baseUrl).toString();
     if (!isSafePublicHttpUrl(absUrl)) continue;
-    const tok = await encryptToken({ u: absUrl, h: headers, e: exp }, env);
+    const tok = await encryptToken({ u: absUrl, h: headers, r: relayFlag, e: exp }, env);
     out.push(`/api/media?t=${tok}`);
   }
 
@@ -907,20 +1032,47 @@ async function handleMedia(request, url, env, cors) {
 
   let customHeaders = payload.h || {};
   const exp = payload.e;
+  const useRelay = payload.r === 1;
   const rangeHeader = request.headers.get("Range");
 
-  const makeFetch = (hdrs) => {
-    const reqHeaders = { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdrs };
-    if (rangeHeader) reqHeaders["Range"] = rangeHeader;
-    return fetch(targetUrl, { headers: reqHeaders, redirect: "follow" });
-  };
+  const extractorUrl = (env.EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
+  const relaySecret = (env.RELAY_SECRET || "").trim();
 
-  let upstream = await makeFetch(customHeaders);
+  let upstream;
+  if (useRelay) {
+    if (!extractorUrl || !relaySecret) {
+      return new Response("Relay is not configured for relayed stream", { status: 502, headers: cors });
+    }
+    const relayUrl = `${extractorUrl}/proxy?url=${encodeURIComponent(targetUrl)}`;
+    const makeRelayFetch = (hdrs) => {
+      const reqHeaders = {
+        "X-Relay-Secret": relaySecret,
+        "X-Upstream-Headers": JSON.stringify(hdrs),
+      };
+      if (rangeHeader) reqHeaders["Range"] = rangeHeader;
+      return fetch(relayUrl, { headers: reqHeaders, redirect: "follow" });
+    };
 
-  if (upstream.status === 403 && Object.keys(customHeaders).length > 0) {
-    await upstream.body?.cancel();
-    upstream = await makeFetch({});
-    if (upstream.ok) customHeaders = {};
+    upstream = await makeRelayFetch(customHeaders);
+    if (upstream.status === 403 && Object.keys(customHeaders).length > 0) {
+      await upstream.body?.cancel();
+      upstream = await makeRelayFetch({});
+      if (upstream.ok || upstream.status === 206) customHeaders = {};
+    }
+  } else {
+    const makeFetch = (hdrs) => {
+      const reqHeaders = { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdrs };
+      if (rangeHeader) reqHeaders["Range"] = rangeHeader;
+      return fetch(targetUrl, { headers: reqHeaders, redirect: "follow" });
+    };
+
+    upstream = await makeFetch(customHeaders);
+
+    if (upstream.status === 403 && Object.keys(customHeaders).length > 0) {
+      await upstream.body?.cancel();
+      upstream = await makeFetch({});
+      if (upstream.ok || upstream.status === 206) customHeaders = {};
+    }
   }
 
   if (!upstream.ok && upstream.status !== 206) {
@@ -928,7 +1080,14 @@ async function handleMedia(request, url, env, cors) {
     return new Response(`Upstream HTTP ${upstream.status}`, { status: 502, headers: cors });
   }
 
-  const finalUrl = upstream.url || targetUrl;
+  const rawFinalUrl = (useRelay ? upstream.headers.get("X-Final-Url") : "") || (!useRelay ? upstream.url : "") || targetUrl;
+  let finalUrl = targetUrl;
+  try {
+    finalUrl = new URL(rawFinalUrl, targetUrl).toString();
+  } catch {
+    finalUrl = targetUrl;
+  }
+
   const ct = (upstream.headers.get("Content-Type") || "").toLowerCase();
   const isPlaylist =
     ct.includes("mpegurl") || new URL(finalUrl).pathname.toLowerCase().endsWith(".m3u8");
@@ -936,7 +1095,7 @@ async function handleMedia(request, url, env, cors) {
   if (isPlaylist) {
     const text = await upstream.text();
     if (text.trimStart().startsWith("#EXTM3U")) {
-      const rewritten = await rewriteM3u8(text, finalUrl, customHeaders, exp, env);
+      const rewritten = await rewriteM3u8(text, finalUrl, customHeaders, useRelay, exp, env);
       return new Response(rewritten, {
         status: 200,
         headers: {
