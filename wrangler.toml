@@ -1,0 +1,8 @@
+name = "popcorn-stream-app"
+main = "worker.js"
+compatibility_date = "2026-12-03"
+
+[assets]
+directory = "./frontend"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/extract", "/media", "/health"]

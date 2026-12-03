@@ -1,0 +1,4 @@
+PROXY_SECRET=replace-with-32-char-random-secret
+TMDB_API_KEY=replace-with-your-tmdb-api-key
+VIDLY_SECRET=replace-with-vidly-cipher-secret
+ALLOWED_ORIGIN=http://localhost:8787

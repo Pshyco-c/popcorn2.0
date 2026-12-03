@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Popcorn — Stream Movies &amp; TV Shows</title>
+  <meta name="description" content="Stream trending movies and TV shows with adaptive HLS playback, multi-server switching, and subtitles.">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://image.tmdb.org">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header site-header--overlay" id="site-header">
+    <div class="container header-inner">
+      <a href="/index.html" class="brand-link" aria-label="Popcorn home">
+        <span class="brand-mark" aria-hidden="true">▶</span>
+        <span>popcorn</span>
+      </a>
+
+      <nav class="header-nav" aria-label="Primary">
+        <ul class="header-nav-list">
+          <li><button type="button" class="nav-link is-active" data-nav-filter="all">Home</button></li>
+          <li><button type="button" class="nav-link" data-nav-filter="movie">Movies</button></li>
+          <li><button type="button" class="nav-link" data-nav-filter="tv">TV Shows</button></li>
+          <li><a href="#trending-section" class="nav-link">Trending</a></li>
+          <li><a href="#discover-section" class="nav-link">Discover</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <a href="#continue-section" class="header-badge-link" id="header-resume-pill" hidden>
+          <span class="header-badge-dot" aria-hidden="true">▶</span>
+          <span>Continue</span>
+        </a>
+        <button
+          type="button"
+          class="mobile-menu-btn"
+          id="mobile-menu-btn"
+          aria-label="Open navigation menu"
+          aria-controls="mobile-drawer"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            <line x1="4" y1="12" x2="20" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            <line x1="4" y1="17" x2="20" y2="17" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <!-- Hero Banner -->
+    <section class="hero-section" aria-label="Featured spotlight">
+      <div id="header-sentinel" style="position:absolute;inset-block-start:0;inline-size:1px;block-size:120px;pointer-events:none;" aria-hidden="true"></div>
+
+      <div class="hero-backdrop-wrap">
+        <img
+          id="hero-backdrop"
+          class="hero-backdrop-img"
+          alt=""
+          fetchpriority="high"
+          width="1280"
+          height="720"
+          hidden
+        >
+        <div class="hero-scrim" aria-hidden="true"></div>
+      </div>
+
+      <div class="container hero-content-grid" id="hero-content">
+        <div class="hero-poster-frame" id="hero-poster-frame">
+          <div class="skeleton-box" style="inline-size:100%;block-size:100%;" aria-hidden="true"></div>
+        </div>
+
+        <div class="hero-info">
+          <p class="hero-year-eyebrow" id="hero-year">Featured</p>
+          <h1 class="hero-title" id="hero-title">Loading Featured Title...</h1>
+          <div class="hero-genres-row" id="hero-genres"></div>
+          <p class="hero-overview" id="hero-overview">Fetching curated trending spotlight from TMDB catalog.</p>
+
+          <div class="hero-specs-row" id="hero-specs">
+            <span class="hero-spec-item" id="hero-runtime-wrap" hidden>
+              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2" />
+                <polyline points="12 7 12 12 15 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              </svg>
+              <span id="hero-runtime"></span>
+            </span>
+            <span class="hero-spec-item">
+              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                <rect x="2" y="5" width="20" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
+                <path d="M10 10.5a2 2 0 1 0 0 3M16.5 10.5a2 2 0 1 0 0 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              </svg>
+              <span>Subtitles</span>
+            </span>
+            <span class="hero-rating-badge" id="hero-rating-wrap">
+              <span class="hero-rating-tag">TMDB</span>
+              <span id="hero-rating">—</span>
+            </span>
+          </div>
+
+          <div class="hero-actions">
+            <a href="#" class="btn-primary-pill" id="hero-watch-btn">
+              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                <polygon points="6,4 20,12 6,20" fill="currentColor" />
+              </svg>
+              <span>Watch Now</span>
+            </a>
+            <button type="button" class="btn-secondary-pill" id="hero-trailer-btn" disabled>
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <polygon points="6,4 20,12 6,20" fill="currentColor" />
+              </svg>
+              <span>Watch trailer</span>
+            </button>
+            <button type="button" class="btn-text-action" id="hero-details-btn" disabled>
+              <span aria-hidden="true">•••</span>
+              <span>Read more</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Spotlight Control Strip -->
+    <div class="spotlight-strip" aria-label="Spotlight and quick type switcher">
+      <div class="container spotlight-strip-inner">
+        <div class="strip-group">
+          <span class="strip-label">Spotlight</span>
+          <div class="spotlight-tabs" id="spotlight-tabs" role="group" aria-label="Select featured title"></div>
+          <button
+            type="button"
+            class="strip-icon-btn"
+            id="spotlight-autoplay-btn"
+            aria-label="Pause spotlight rotation"
+          >
+            <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" id="spotlight-autoplay-icon">
+              <rect x="6" y="4" width="4" height="16" fill="currentColor" />
+              <rect x="14" y="4" width="4" height="16" fill="currentColor" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="strip-group">
+          <span class="strip-label">Format</span>
+          <div class="quick-type-tabs" role="group" aria-label="Quick media type filter">
+            <button type="button" class="quick-type-btn" data-type-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="quick-type-btn" data-type-filter="movie" aria-pressed="false">Movies</button>
+            <button type="button" class="quick-type-btn" data-type-filter="tv" aria-pressed="false">TV Shows</button>
+          </div>
+        </div>
+
+        <a href="#" class="btn-primary-pill" id="strip-cta-btn">
+          <span>Stream Featured</span>
+        </a>
+      </div>
+    </div>
+
+    <!-- Filter & Search Toolbar -->
+    <section class="catalog-toolbar-section container" aria-label="Browse filters and search">
+      <search>
+        <div class="filter-toolbar">
+          <div class="filter-controls-left">
+            <div class="filter-tabs" role="group" aria-label="Catalog type">
+              <button type="button" class="filter-tab-btn" data-type-filter="all" aria-pressed="true">All Formats</button>
+              <button type="button" class="filter-tab-btn" data-type-filter="movie" aria-pressed="false">Movies</button>
+              <button type="button" class="filter-tab-btn" data-type-filter="tv" aria-pressed="false">TV Shows</button>
+            </div>
+
+            <label class="visually-hidden" for="genre-select">Filter by genre</label>
+            <select id="genre-select" class="cinema-select">
+              <option value="">All Genres</option>
+            </select>
+
+            <label class="visually-hidden" for="sort-select">Sort catalog</label>
+            <select id="sort-select" class="cinema-select">
+              <option value="popularity.desc">Most Popular</option>
+              <option value="vote_average.desc">Top Rated</option>
+              <option value="primary_release_date.desc">Newest Releases</option>
+            </select>
+          </div>
+
+          <form class="search-box" id="search-form" role="search">
+            <label class="visually-hidden" for="search-input">Search movies and TV shows</label>
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              name="q"
+              placeholder="Search by title..."
+              autocomplete="off"
+            >
+            <button
+              type="button"
+              id="search-clear-btn"
+              class="search-clear-btn"
+              aria-label="Clear search"
+              hidden
+            >
+              ×
+            </button>
+            <svg class="search-submit-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2" />
+              <line x1="20" y1="20" x2="16.2" y2="16.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </form>
+        </div>
+      </search>
+
+      <div class="genre-pills-bar" id="genre-pills" role="group" aria-label="Genre filter pills">
+        <button type="button" class="genre-pill" data-genre-id="" aria-pressed="true">All Genres</button>
+      </div>
+    </section>
+
+    <!-- Live Search / Filtered Results Section -->
+    <section class="media-section container" id="results-section" aria-labelledby="results-heading" hidden>
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="results-heading">Results</h2>
+          <p class="section-subtitle" id="results-status" role="status" aria-live="polite"></p>
+        </div>
+        <button type="button" class="btn-secondary-pill" id="reset-filters-btn">Clear Filters</button>
+      </div>
+
+      <div class="poster-grid" id="results-grid"></div>
+      <div class="grid-footer-bar" id="results-footer" hidden>
+        <button type="button" class="btn-primary-pill" id="results-load-more">Show more</button>
+      </div>
+    </section>
+
+    <!-- Continue Watching Carousel (Persisted in localStorage) -->
+    <section class="media-section container" id="continue-section" aria-labelledby="continue-heading" hidden>
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="continue-heading">Continue Watching</h2>
+          <span class="section-subtitle">Pick up right where you left off</span>
+        </div>
+        <div class="carousel-nav-controls">
+          <button type="button" class="carousel-btn" id="continue-prev" aria-label="Scroll Continue Watching left">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="15 18 9 12 15 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="carousel-btn" id="continue-next" aria-label="Scroll Continue Watching right">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="9 18 15 12 9 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div class="carousel-track" id="continue-track" tabindex="0" role="list" aria-label="Continue Watching titles"></div>
+    </section>
+
+    <!-- Trending This Week Carousel -->
+    <section class="media-section container" id="trending-section" aria-labelledby="trending-heading">
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="trending-heading">Trending This Week</h2>
+          <span class="section-subtitle">Most watched across movies &amp; series</span>
+        </div>
+        <div class="carousel-nav-controls">
+          <button type="button" class="carousel-btn" id="trending-prev" aria-label="Scroll Trending This Week left">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="15 18 9 12 15 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="carousel-btn" id="trending-next" aria-label="Scroll Trending This Week right">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="9 18 15 12 9 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div class="carousel-track" id="trending-track" tabindex="0" role="list" aria-label="Trending titles"></div>
+    </section>
+
+    <!-- Popular Movies Carousel -->
+    <section class="media-section container" id="popular-movies-section" aria-labelledby="popular-movies-heading">
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="popular-movies-heading">Popular Movies</h2>
+          <span class="section-subtitle">Box-office favorites &amp; new hits</span>
+        </div>
+        <div class="carousel-nav-controls">
+          <button type="button" class="carousel-btn" id="popular-movies-prev" aria-label="Scroll Popular Movies left">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="15 18 9 12 15 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="carousel-btn" id="popular-movies-next" aria-label="Scroll Popular Movies right">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="9 18 15 12 9 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div class="carousel-track" id="popular-movies-track" tabindex="0" role="list" aria-label="Popular Movies"></div>
+    </section>
+
+    <!-- Top Rated Movies Carousel -->
+    <section class="media-section container" id="top-rated-section" aria-labelledby="top-rated-heading">
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="top-rated-heading">Top Rated Cinema</h2>
+          <span class="section-subtitle">Highest critical &amp; audience scores</span>
+        </div>
+        <div class="carousel-nav-controls">
+          <button type="button" class="carousel-btn" id="top-rated-prev" aria-label="Scroll Top Rated Cinema left">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="15 18 9 12 15 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="carousel-btn" id="top-rated-next" aria-label="Scroll Top Rated Cinema right">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="9 18 15 12 9 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div class="carousel-track" id="top-rated-track" tabindex="0" role="list" aria-label="Top Rated Cinema"></div>
+    </section>
+
+    <!-- Popular TV Shows Carousel -->
+    <section class="media-section container" id="popular-tv-section" aria-labelledby="popular-tv-heading">
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="popular-tv-heading">Popular TV Shows</h2>
+          <span class="section-subtitle">Binge-worthy seasons &amp; new episodes</span>
+        </div>
+        <div class="carousel-nav-controls">
+          <button type="button" class="carousel-btn" id="popular-tv-prev" aria-label="Scroll Popular TV Shows left">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="15 18 9 12 15 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="carousel-btn" id="popular-tv-next" aria-label="Scroll Popular TV Shows right">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polyline points="9 18 15 12 9 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div class="carousel-track" id="popular-tv-track" tabindex="0" role="list" aria-label="Popular TV Shows"></div>
+    </section>
+
+    <!-- 4-Column Browse Catalog Grid -->
+    <section class="media-section container" id="discover-section" aria-labelledby="discover-heading">
+      <div class="section-header">
+        <div class="section-heading-group">
+          <h2 class="section-title" id="discover-heading">Explore Catalog</h2>
+          <span class="section-subtitle" id="discover-subtitle">Curated films &amp; series ready to stream</span>
+        </div>
+      </div>
+
+      <div class="poster-grid" id="discover-grid"></div>
+
+      <div class="grid-footer-bar">
+        <button type="button" class="btn-primary-pill" id="discover-show-more">Show more</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand-col">
+        <a href="/index.html" class="brand-link">
+          <span class="brand-mark" aria-hidden="true">▶</span>
+          <span>popcorn</span>
+        </a>
+        <p class="footer-copy">Metadata powered by TMDB. Adaptive HLS &amp; MP4 streaming.</p>
+      </div>
+
+      <nav aria-label="Footer">
+        <ul class="footer-nav-list">
+          <li><a href="/index.html" class="footer-nav-link">Home</a></li>
+          <li><a href="/index.html?type=movie" class="footer-nav-link">Movies</a></li>
+          <li><a href="/index.html?type=tv" class="footer-nav-link">TV Shows</a></li>
+          <li><a href="#trending-section" class="footer-nav-link">Trending</a></li>
+          <li><a href="#discover-section" class="footer-nav-link">Discover</a></li>
+        </ul>
+      </nav>
+
+      <div class="footer-badges" aria-label="Supported formats">
+        <span class="footer-circle-link" title="HD">HD</span>
+        <span class="footer-circle-link" title="Subtitles">CC</span>
+        <span class="footer-circle-link" title="HLS">HLS</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Mobile Navigation Drawer -->
+  <dialog id="mobile-drawer" class="mobile-drawer" closedby="any" aria-labelledby="mobile-drawer-title">
+    <div class="mobile-drawer-header">
+      <h1 id="mobile-drawer-title" class="dialog-title">Browse Popcorn</h1>
+      <button type="button" class="dialog-close-btn" data-close-drawer aria-label="Close navigation menu">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+          <line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+        </svg>
+      </button>
+    </div>
+    <nav class="mobile-drawer-nav" aria-label="Mobile navigation">
+      <button type="button" class="nav-link is-active" data-nav-filter="all" data-close-drawer>Home</button>
+      <button type="button" class="nav-link" data-nav-filter="movie" data-close-drawer>Movies</button>
+      <button type="button" class="nav-link" data-nav-filter="tv" data-close-drawer>TV Shows</button>
+      <a href="#trending-section" class="nav-link" data-close-drawer>Trending</a>
+      <a href="#discover-section" class="nav-link" data-close-drawer>Discover</a>
+    </nav>
+  </dialog>
+
+  <!-- Trailer Modal Dialog -->
+  <dialog id="trailer-dialog" class="cinema-dialog" closedby="any" aria-labelledby="trailer-dialog-title">
+    <div class="dialog-header">
+      <h1 id="trailer-dialog-title" class="dialog-title" data-trailer-title>Trailer</h1>
+      <form method="dialog">
+        <button type="submit" class="dialog-close-btn" aria-label="Close trailer modal">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            <line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="trailer-frame-wrap" data-trailer-frame-wrap></div>
+  </dialog>
+
+  <!-- Title Details Modal Dialog -->
+  <dialog id="details-dialog" class="cinema-dialog" closedby="any" aria-labelledby="details-dialog-title">
+    <div class="dialog-header">
+      <h1 id="details-dialog-title" class="dialog-title" data-details-title>Title Details</h1>
+      <form method="dialog">
+        <button type="submit" class="dialog-close-btn" aria-label="Close details modal">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            <line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="details-dialog-body" data-details-body></div>
+  </dialog>
+
+  <script type="module" src="/js/home.js"></script>
+</body>
+</html>
