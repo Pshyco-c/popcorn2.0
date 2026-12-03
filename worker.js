@@ -28,6 +28,8 @@ export default {
 
     try {
       if (url.pathname === "/health" || url.pathname === "/api/health") {
+        const extractorUrl = (env.EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
+        const relaySecret = (env.RELAY_SECRET || "").trim();
         return jsonResponse(
           {
             ok: true,
@@ -36,6 +38,7 @@ export default {
             secretConfigured: Boolean(env.PROXY_SECRET && env.PROXY_SECRET.length >= 16),
             tmdbConfigured: Boolean(env.TMDB_API_KEY),
             vidlySecretConfigured: Boolean(env.VIDLY_SECRET && env.VIDLY_SECRET.trim().length > 0),
+            relayConfigured: Boolean(extractorUrl && relaySecret),
           },
           200,
           cors
@@ -444,88 +447,163 @@ async function handleExtract(request, url, env, ctx, cors) {
     }
   }
 
-  const pageUrl =
-    target.type === "movie"
-      ? `${VIDLY_ORIGIN}/movie/${target.id}`
-      : `${VIDLY_ORIGIN}/tv/${target.id}/${target.season}/${target.episode}`;
-
-  const pageResp = await fetch(pageUrl, {
-    headers: {
-      "User-Agent": DEFAULT_UA,
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      Referer: VIDLY_REFERER,
-    },
-  });
-
-  if (!pageResp.ok) {
-    return jsonResponse({ ok: false, error: `Vidly page returned HTTP ${pageResp.status}` }, 502, cors);
-  }
-
-  const html = await pageResp.text();
-  const sealedMatch = html.match(/\\?"sealed\\?"\s*:\s*\\?"(v1\.[A-Za-z0-9_-]+)\\?"/);
-  const tokenMatch = html.match(/\\?"token\\?"\s*:\s*\\?"([a-z0-9]+\.[A-Za-z0-9_-]+)\\?"/);
-
-  if (!sealedMatch) {
-    return jsonResponse({ ok: false, error: "Could not locate stream payload on Vidly page" }, 502, cors);
-  }
-
-  let initData;
-  try {
-    initData = decryptVidlyPayload(sealedMatch[1], env);
-  } catch (err) {
-    return jsonResponse({ ok: false, error: `Decryption failed: ${err.message}` }, 502, cors);
-  }
-
-  const token = tokenMatch ? tokenMatch[1] : "";
-  const initProvider = ((initData.provider && initData.provider.id) || "default").trim();
-  const servers = Array.isArray(initData.servers) ? initData.servers : [];
+  const extractorUrl = (env.EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
+  const relaySecret = (env.RELAY_SECRET || "").trim();
   const exp = Math.floor(Date.now() / 1000) + 3600;
 
+  let servers = [];
   let chosenServer = "";
   let playable = [];
 
-  if (!preferredServer || preferredServer === initProvider.toLowerCase()) {
-    playable = await formatPlayableSources(initData.streams || [], exp, env);
-    if (playable.length > 0) chosenServer = initProvider;
-  }
-
-  if (playable.length === 0 && token && servers.length > 0) {
-    const orderedServers = preferredServer
-      ? servers.filter((s) => (s?.id || "").toLowerCase() === preferredServer)
-      : servers.filter((s) => (s?.id || "").toLowerCase() !== initProvider.toLowerCase());
-
-    for (const srv of orderedServers) {
-      const srvId = (srv?.id || "").trim();
-      if (!srvId) continue;
-
-      const qs = new URLSearchParams({
-        kind: target.type,
-        provider: srvId,
-        t: token,
-        tmdb: target.id,
-      });
-      if (target.type === "tv") {
-        qs.set("s", target.season);
-        qs.set("e", target.episode);
-      }
-
+  if (extractorUrl) {
+    const fetchViaRelay = async (serverId = "") => {
+      const relayEndpoint =
+        `${extractorUrl}/extract?type=${target.type}&id=${target.id}&season=${target.season}&episode=${target.episode}&server=${encodeURIComponent(serverId)}`;
       try {
-        const srcResp = await fetch(`${VIDLY_ORIGIN}/api/sources?${qs.toString()}`, {
-          headers: { "User-Agent": DEFAULT_UA, Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER },
+        const resp = await fetch(relayEndpoint, {
+          headers: {
+            Accept: "application/json",
+            "X-Relay-Secret": relaySecret,
+          },
         });
-        if (!srcResp.ok) continue;
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch {
+          data = null;
+        }
+        if (!resp.ok || !data || typeof data !== "object") {
+          return {
+            ok: false,
+            error: data?.error || `Relay returned HTTP ${resp.status}`,
+            servers: Array.isArray(data?.servers) ? data.servers : [],
+          };
+        }
+        return data;
+      } catch (err) {
+        return {
+          ok: false,
+          error: err?.message || "Failed to connect to extraction relay",
+          servers: [],
+        };
+      }
+    };
 
-        const cipherText = (await srcResp.text()).trim();
-        if (!cipherText.startsWith("v1.")) continue;
+    const firstResult = await fetchViaRelay(preferredServer);
+    if (!firstResult?.ok) {
+      const errBody = {
+        ok: false,
+        error: firstResult?.error || "Relay extraction failed",
+      };
+      if (Array.isArray(firstResult?.servers) && firstResult.servers.length > 0) {
+        errBody.servers = firstResult.servers.map((s) => ({ id: s.id, label: s.label || s.id }));
+      }
+      return jsonResponse(errBody, 502, cors);
+    }
 
-        const srvData = decryptVidlyPayload(cipherText, env);
-        playable = await formatPlayableSources(srvData.streams || [], exp, env);
+    servers = Array.isArray(firstResult.servers) ? firstResult.servers : [];
+    const initialServer = (firstResult.server || preferredServer || "").trim();
+    playable = await formatPlayableSources(firstResult.streams || [], exp, env);
+    if (playable.length > 0) {
+      chosenServer = initialServer;
+    }
+
+    if (playable.length === 0 && !preferredServer && Array.isArray(servers)) {
+      const triedLower = initialServer.toLowerCase();
+      for (const srv of servers) {
+        const srvId = (srv?.id || "").trim();
+        if (!srvId || srvId.toLowerCase() === triedLower) continue;
+
+        const srvResult = await fetchViaRelay(srvId);
+        if (!srvResult?.ok) continue;
+
+        playable = await formatPlayableSources(srvResult.streams || [], exp, env);
         if (playable.length > 0) {
-          chosenServer = srvId;
+          chosenServer = (srvResult.server || srvId).trim();
           break;
         }
-      } catch {
-        continue;
+      }
+    }
+  } else {
+    const pageUrl =
+      target.type === "movie"
+        ? `${VIDLY_ORIGIN}/movie/${target.id}`
+        : `${VIDLY_ORIGIN}/tv/${target.id}/${target.season}/${target.episode}`;
+
+    const pageResp = await fetch(pageUrl, {
+      headers: {
+        "User-Agent": DEFAULT_UA,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: VIDLY_REFERER,
+      },
+    });
+
+    if (!pageResp.ok) {
+      return jsonResponse({ ok: false, error: `Vidly page returned HTTP ${pageResp.status}` }, 502, cors);
+    }
+
+    const html = await pageResp.text();
+    const sealedMatch = html.match(/\\?"sealed\\?"\s*:\s*\\?"(v1\.[A-Za-z0-9_-]+)\\?"/);
+    const tokenMatch = html.match(/\\?"token\\?"\s*:\s*\\?"([a-z0-9]+\.[A-Za-z0-9_-]+)\\?"/);
+
+    if (!sealedMatch) {
+      return jsonResponse({ ok: false, error: "Could not locate stream payload on Vidly page" }, 502, cors);
+    }
+
+    let initData;
+    try {
+      initData = decryptVidlyPayload(sealedMatch[1], env);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: `Decryption failed: ${err.message}` }, 502, cors);
+    }
+
+    const token = tokenMatch ? tokenMatch[1] : "";
+    const initProvider = ((initData.provider && initData.provider.id) || "default").trim();
+    servers = Array.isArray(initData.servers) ? initData.servers : [];
+
+    if (!preferredServer || preferredServer === initProvider.toLowerCase()) {
+      playable = await formatPlayableSources(initData.streams || [], exp, env);
+      if (playable.length > 0) chosenServer = initProvider;
+    }
+
+    if (playable.length === 0 && token && servers.length > 0) {
+      const orderedServers = preferredServer
+        ? servers.filter((s) => (s?.id || "").toLowerCase() === preferredServer)
+        : servers.filter((s) => (s?.id || "").toLowerCase() !== initProvider.toLowerCase());
+
+      for (const srv of orderedServers) {
+        const srvId = (srv?.id || "").trim();
+        if (!srvId) continue;
+
+        const qs = new URLSearchParams({
+          kind: target.type,
+          provider: srvId,
+          t: token,
+          tmdb: target.id,
+        });
+        if (target.type === "tv") {
+          qs.set("s", target.season);
+          qs.set("e", target.episode);
+        }
+
+        try {
+          const srcResp = await fetch(`${VIDLY_ORIGIN}/api/sources?${qs.toString()}`, {
+            headers: { "User-Agent": DEFAULT_UA, Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER },
+          });
+          if (!srcResp.ok) continue;
+
+          const cipherText = (await srcResp.text()).trim();
+          if (!cipherText.startsWith("v1.")) continue;
+
+          const srvData = decryptVidlyPayload(cipherText, env);
+          playable = await formatPlayableSources(srvData.streams || [], exp, env);
+          if (playable.length > 0) {
+            chosenServer = srvId;
+            break;
+          }
+        } catch {
+          continue;
+        }
       }
     }
   }
