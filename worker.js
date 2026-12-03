@@ -303,15 +303,124 @@ async function decryptToken(token, env) {
 }
 
 // ---------- Stream Probing & Master M3U8 Parsing ----------
+async function readProbeBody(resp, isBinaryCandidate) {
+  if (!resp.body) {
+    return {
+      kind: isBinaryCandidate ? "mp4" : "unknown",
+      playlistText: null,
+      truncated: false,
+    };
+  }
+
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  let headChecked = false;
+  let isHls = false;
+  const MAX_PROBE_BYTES = 512 * 1024;
+  const decoder = new TextDecoder();
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      chunks.push(value);
+      totalBytes += value.byteLength;
+
+      if (!headChecked) {
+        const preview = decoder.decode(concatChunks(chunks, 256)).trimStart();
+        if (preview.length >= 7 || totalBytes >= 256) {
+          headChecked = true;
+          isHls = preview.startsWith("#EXTM3U");
+
+          if (!isHls) {
+            await reader.cancel().catch(() => {});
+            return {
+              kind: isBinaryCandidate ? "mp4" : "unknown",
+              playlistText: null,
+              truncated: false,
+            };
+          }
+        }
+      }
+
+      if (totalBytes >= MAX_PROBE_BYTES) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { kind: "unknown", playlistText: null, truncated: false };
+  }
+
+  if (totalBytes === 0) {
+    return {
+      kind: isBinaryCandidate ? "mp4" : "unknown",
+      playlistText: null,
+      truncated: false,
+    };
+  }
+
+  const text = decoder.decode(concatChunks(chunks, totalBytes));
+  if (text.trimStart().startsWith("#EXTM3U")) {
+    const contentRange = resp.headers.get("Content-Range") || "";
+    const rangeMatch = contentRange.match(/bytes\s+\d+-(\d+)\/(\d+|\*)/i);
+    const truncated =
+      resp.status === 206 &&
+      Boolean(
+        rangeMatch &&
+          (rangeMatch[2] === "*" ? totalBytes >= 2048 : parseInt(rangeMatch[2], 10) > totalBytes)
+      );
+    return { kind: "hls", playlistText: text, truncated };
+  }
+
+  return {
+    kind: isBinaryCandidate ? "mp4" : "unknown",
+    playlistText: null,
+    truncated: false,
+  };
+}
+
+function concatChunks(chunks, limit) {
+  const total = Math.min(
+    limit,
+    chunks.reduce((sum, c) => sum + c.byteLength, 0)
+  );
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= total) break;
+    const slice = chunk.subarray(0, total - offset);
+    out.set(slice, offset);
+    offset += slice.byteLength;
+  }
+  return out;
+}
+
 async function probeStream(streamUrl) {
-  const headerCandidates = [{ Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER }, {}];
+  const headerCandidates = [
+    { Referer: VIDLY_REFERER },
+    { Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER },
+    {},
+  ];
+  let lastStatus = 0;
 
   for (const hdr of headerCandidates) {
     try {
       const resp = await fetch(streamUrl, {
-        headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdr },
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Accept: "*/*",
+          Range: "bytes=0-2047",
+          ...hdr,
+        },
         redirect: "follow",
       });
+      lastStatus = resp.status;
+
       if (!resp.ok && resp.status !== 206) {
         await resp.body?.cancel();
         continue;
@@ -319,21 +428,61 @@ async function probeStream(streamUrl) {
 
       const finalUrl = resp.url || streamUrl;
       const ct = (resp.headers.get("Content-Type") || "").toLowerCase();
+      const pathname = new URL(finalUrl).pathname.toLowerCase();
+      const isBinaryCandidate =
+        ct.includes("video/") ||
+        ct.includes("application/octet-stream") ||
+        ct.includes("binary/octet-stream") ||
+        /\.(mp4|mkv|webm)$/i.test(pathname);
 
-      if (ct.includes("video/mp4") || new URL(finalUrl).pathname.toLowerCase().endsWith(".mp4")) {
-        await resp.body?.cancel();
-        return { ok: true, headers: hdr, media: "mp4", playlistText: null, baseUrl: finalUrl };
+      const inspected = await readProbeBody(resp, isBinaryCandidate);
+
+      if (inspected.kind === "hls") {
+        let playlistText = inspected.playlistText;
+        if (inspected.truncated) {
+          try {
+            const fullResp = await fetch(streamUrl, {
+              headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdr },
+              redirect: "follow",
+            });
+            if (fullResp.ok) {
+              const fullText = await fullResp.text();
+              if (fullText.trimStart().startsWith("#EXTM3U")) {
+                playlistText = fullText;
+              }
+            } else {
+              await fullResp.body?.cancel();
+            }
+          } catch {
+            // Keep initial prefix playlist if full re-fetch fails
+          }
+        }
+        return {
+          ok: true,
+          status: resp.status,
+          headers: hdr,
+          media: "hls",
+          playlistText,
+          baseUrl: finalUrl,
+        };
       }
 
-      const text = await resp.text();
-      if (!text.trimStart().startsWith("#EXTM3U")) continue;
-
-      return { ok: true, headers: hdr, media: "hls", playlistText: text, baseUrl: finalUrl };
+      if (inspected.kind === "mp4") {
+        return {
+          ok: true,
+          status: resp.status,
+          headers: hdr,
+          media: "mp4",
+          playlistText: null,
+          baseUrl: finalUrl,
+        };
+      }
     } catch {
       continue;
     }
   }
-  return { ok: false };
+
+  return { ok: false, status: lastStatus };
 }
 
 async function parseMasterVariants(text, masterUrl, headers, exp, env) {
@@ -377,12 +526,17 @@ async function parseMasterVariants(text, masterUrl, headers, exp, env) {
 
 async function formatPlayableSources(rawStreams, exp, env) {
   const playable = [];
+  const probeStatuses = [];
 
   for (let i = 0; i < (rawStreams || []).length; i++) {
     const src = rawStreams[i];
-    if (!src || typeof src.url !== "string" || !isSafePublicHttpUrl(src.url)) continue;
+    if (!src || typeof src.url !== "string" || !isSafePublicHttpUrl(src.url)) {
+      probeStatuses.push("invalid_url");
+      continue;
+    }
 
     const probe = await probeStream(src.url);
+    probeStatuses.push(probe.ok ? probe.status || 200 : probe.status ?? 0);
     if (!probe.ok) continue;
 
     const tok = await encryptToken({ u: src.url, h: probe.headers, e: exp }, env);
@@ -417,7 +571,7 @@ async function formatPlayableSources(rawStreams, exp, env) {
     });
   }
 
-  return playable;
+  return { playable, probeStatuses };
 }
 
 // ---------- /api/extract Route ----------
@@ -454,6 +608,7 @@ async function handleExtract(request, url, env, ctx, cors) {
   let servers = [];
   let chosenServer = "";
   let playable = [];
+  const diagnostics = [];
 
   if (extractorUrl) {
     const fetchViaRelay = async (serverId = "") => {
@@ -475,6 +630,7 @@ async function handleExtract(request, url, env, ctx, cors) {
         if (!resp.ok || !data || typeof data !== "object") {
           return {
             ok: false,
+            status: resp.status,
             error: data?.error || `Relay returned HTTP ${resp.status}`,
             servers: Array.isArray(data?.servers) ? data.servers : [],
           };
@@ -483,6 +639,7 @@ async function handleExtract(request, url, env, ctx, cors) {
       } catch (err) {
         return {
           ok: false,
+          status: 0,
           error: err?.message || "Failed to connect to extraction relay",
           servers: [],
         };
@@ -503,7 +660,14 @@ async function handleExtract(request, url, env, ctx, cors) {
 
     servers = Array.isArray(firstResult.servers) ? firstResult.servers : [];
     const initialServer = (firstResult.server || preferredServer || "").trim();
-    playable = await formatPlayableSources(firstResult.streams || [], exp, env);
+    const initialStreams = Array.isArray(firstResult.streams) ? firstResult.streams : [];
+    const firstFormatted = await formatPlayableSources(initialStreams, exp, env);
+    diagnostics.push({
+      server: initialServer || preferredServer || "default",
+      rawCount: initialStreams.length,
+      probeStatuses: firstFormatted.probeStatuses,
+    });
+    playable = firstFormatted.playable;
     if (playable.length > 0) {
       chosenServer = initialServer;
     }
@@ -515,9 +679,23 @@ async function handleExtract(request, url, env, ctx, cors) {
         if (!srvId || srvId.toLowerCase() === triedLower) continue;
 
         const srvResult = await fetchViaRelay(srvId);
-        if (!srvResult?.ok) continue;
+        if (!srvResult?.ok) {
+          diagnostics.push({
+            server: srvId,
+            rawCount: 0,
+            probeStatuses: [srvResult?.status ?? "relay_error"],
+          });
+          continue;
+        }
 
-        playable = await formatPlayableSources(srvResult.streams || [], exp, env);
+        const srvStreams = Array.isArray(srvResult.streams) ? srvResult.streams : [];
+        const srvFormatted = await formatPlayableSources(srvStreams, exp, env);
+        diagnostics.push({
+          server: (srvResult.server || srvId).trim(),
+          rawCount: srvStreams.length,
+          probeStatuses: srvFormatted.probeStatuses,
+        });
+        playable = srvFormatted.playable;
         if (playable.length > 0) {
           chosenServer = (srvResult.server || srvId).trim();
           break;
@@ -562,7 +740,14 @@ async function handleExtract(request, url, env, ctx, cors) {
     servers = Array.isArray(initData.servers) ? initData.servers : [];
 
     if (!preferredServer || preferredServer === initProvider.toLowerCase()) {
-      playable = await formatPlayableSources(initData.streams || [], exp, env);
+      const initStreams = Array.isArray(initData.streams) ? initData.streams : [];
+      const initFormatted = await formatPlayableSources(initStreams, exp, env);
+      diagnostics.push({
+        server: initProvider,
+        rawCount: initStreams.length,
+        probeStatuses: initFormatted.probeStatuses,
+      });
+      playable = initFormatted.playable;
       if (playable.length > 0) chosenServer = initProvider;
     }
 
@@ -590,18 +775,32 @@ async function handleExtract(request, url, env, ctx, cors) {
           const srcResp = await fetch(`${VIDLY_ORIGIN}/api/sources?${qs.toString()}`, {
             headers: { "User-Agent": DEFAULT_UA, Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER },
           });
-          if (!srcResp.ok) continue;
+          if (!srcResp.ok) {
+            diagnostics.push({ server: srvId, rawCount: 0, probeStatuses: [srcResp.status] });
+            continue;
+          }
 
           const cipherText = (await srcResp.text()).trim();
-          if (!cipherText.startsWith("v1.")) continue;
+          if (!cipherText.startsWith("v1.")) {
+            diagnostics.push({ server: srvId, rawCount: 0, probeStatuses: ["invalid_cipher"] });
+            continue;
+          }
 
           const srvData = decryptVidlyPayload(cipherText, env);
-          playable = await formatPlayableSources(srvData.streams || [], exp, env);
+          const srvStreams = Array.isArray(srvData.streams) ? srvData.streams : [];
+          const srvFormatted = await formatPlayableSources(srvStreams, exp, env);
+          diagnostics.push({
+            server: srvId,
+            rawCount: srvStreams.length,
+            probeStatuses: srvFormatted.probeStatuses,
+          });
+          playable = srvFormatted.playable;
           if (playable.length > 0) {
             chosenServer = srvId;
             break;
           }
         } catch {
+          diagnostics.push({ server: srvId, rawCount: 0, probeStatuses: ["error"] });
           continue;
         }
       }
@@ -614,6 +813,7 @@ async function handleExtract(request, url, env, ctx, cors) {
         ok: false,
         error: "No playable stream found across available Vidly servers",
         servers: servers.map((s) => ({ id: s.id, label: s.label || s.id })),
+        diagnostics,
       },
       502,
       cors
