@@ -2,6 +2,16 @@ const VIDLY_ORIGIN = "https://vidly.pro";
 const VIDLY_REFERER = "https://vidly.pro/";
 const EXTRACT_CACHE_TTL = 1200; // 20 minutes
 const TMDB_CACHE_TTL = 1800; // 30 minutes
+const DEFAULT_SERVER_IDS = [
+  "singularity",
+  "prism",
+  "zephyr",
+  "comet",
+  "nimbus",
+  "flux",
+  "citadel",
+  "ember",
+];
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -407,40 +417,34 @@ function extractCustomHeaders(rawHeaders) {
   }
   for (const [k, v] of Object.entries(rawHeaders)) {
     if (typeof k === "string" && typeof v === "string" && k.trim()) {
-      out[k.trim()] = v;
+      const key = k.trim().toLowerCase() === "referer" ? "Referer" : k.trim();
+      out[key] = v;
     }
   }
   return out;
 }
 
-function buildProbeHeaderCandidates(rawHeaders) {
-  const custom = extractCustomHeaders(rawHeaders);
-  const hasCustom = Object.keys(custom).length > 0;
-  const hasReferer = Object.keys(custom).some((k) => k.toLowerCase() === "referer");
-
-  const rawCandidates = [];
-  if (hasCustom) {
-    rawCandidates.push(custom);
-    if (!hasReferer) {
-      rawCandidates.push({ ...custom, Referer: VIDLY_REFERER });
-    }
-  }
-  rawCandidates.push({ Referer: VIDLY_REFERER });
-  rawCandidates.push({ Origin: VIDLY_ORIGIN, Referer: VIDLY_REFERER });
-  rawCandidates.push({});
-
-  const candidates = [];
+function buildFallbackServerIds(servers, alreadyTriedId = "") {
+  const triedLower = String(alreadyTriedId || "").trim().toLowerCase();
   const seen = new Set();
-  for (const cand of rawCandidates) {
-    const key = JSON.stringify(cand);
-    if (!seen.has(key)) {
-      seen.add(key);
-      candidates.push(cand);
-    }
+  const ordered = [];
+
+  for (const srv of Array.isArray(servers) ? servers : []) {
+    const id = (srv?.id || "").trim();
+    const lower = id.toLowerCase();
+    if (!id || lower === triedLower || seen.has(lower)) continue;
+    seen.add(lower);
+    ordered.push(id);
   }
 
-  const bestHeaders = hasCustom ? custom : { Referer: VIDLY_REFERER };
-  return { candidates, bestHeaders };
+  for (const id of DEFAULT_SERVER_IDS) {
+    const lower = id.toLowerCase();
+    if (lower === triedLower || seen.has(lower)) continue;
+    seen.add(lower);
+    ordered.push(id);
+  }
+
+  return ordered;
 }
 
 async function inspectProbeResponse(resp, fallbackUrl, fetchFullPlaylist, viaRelay, headers) {
@@ -507,59 +511,54 @@ async function inspectProbeResponse(resp, fallbackUrl, fetchFullPlaylist, viaRel
 
 async function probeStream(streamObj, env) {
   const streamUrl = typeof streamObj === "string" ? streamObj : streamObj?.url;
-  const { candidates, bestHeaders } = buildProbeHeaderCandidates(
+  const customHeaders = extractCustomHeaders(
     typeof streamObj === "object" && streamObj ? streamObj.headers : null
   );
-
+  const mergedHeaders = { Referer: VIDLY_REFERER, ...customHeaders };
   let lastStatus = 0;
-  let all403 = candidates.length > 0;
 
-  for (const hdr of candidates) {
-    try {
-      const resp = await fetch(streamUrl, {
-        headers: {
-          "User-Agent": DEFAULT_UA,
-          Accept: "*/*",
-          Range: "bytes=0-2047",
-          ...hdr,
-        },
-        redirect: "follow",
-      });
-      lastStatus = resp.status;
-      if (resp.status !== 403) all403 = false;
+  // Call 1: Direct Worker edge fetch
+  try {
+    const resp = await fetch(streamUrl, {
+      headers: {
+        "User-Agent": DEFAULT_UA,
+        Accept: "*/*",
+        ...mergedHeaders,
+        Range: "bytes=0-2047",
+      },
+      redirect: "follow",
+    });
+    lastStatus = resp.status;
 
-      if (!resp.ok && resp.status !== 206) {
-        await resp.body?.cancel();
-        continue;
-      }
-
+    if (resp.ok || resp.status === 206) {
       const result = await inspectProbeResponse(
         resp,
         streamUrl,
         () =>
           fetch(streamUrl, {
-            headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...hdr },
+            headers: { "User-Agent": DEFAULT_UA, Accept: "*/*", ...mergedHeaders },
             redirect: "follow",
           }),
         false,
-        hdr
+        mergedHeaders
       );
       if (result) return result;
-    } catch {
-      all403 = false;
-      continue;
+    } else {
+      await resp.body?.cancel();
     }
+  } catch {
+    // Fall through to relay fallback
   }
 
-  // Relay Media Fallback when all direct Worker candidates return 403
+  // Call 2: Relay Media Fallback when direct Worker fetch fails
   const extractorUrl = (env?.EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
   const relaySecret = (env?.RELAY_SECRET || "").trim();
 
-  if (all403 && extractorUrl && relaySecret) {
+  if (extractorUrl && relaySecret) {
     const proxyEndpoint = `${extractorUrl}/proxy?url=${encodeURIComponent(streamUrl)}`;
     const relayHeaders = {
       "X-Relay-Secret": relaySecret,
-      "X-Upstream-Headers": JSON.stringify(bestHeaders),
+      "X-Upstream-Headers": JSON.stringify(mergedHeaders),
     };
     try {
       const relayResp = await fetch(proxyEndpoint, {
@@ -578,14 +577,14 @@ async function probeStream(streamObj, env) {
               redirect: "follow",
             }),
           true,
-          bestHeaders
+          mergedHeaders
         );
         if (result) return result;
       } else {
         await relayResp.body?.cancel();
       }
     } catch {
-      // Keep lastStatus from prior attempts
+      // Keep lastStatus from prior attempt
     }
   }
 
@@ -637,9 +636,10 @@ async function parseMasterVariants(text, masterUrl, headers, viaRelay, exp, env)
 async function formatPlayableSources(rawStreams, exp, env) {
   const playable = [];
   const probeStatuses = [];
+  const streamsToProbe = Array.isArray(rawStreams) ? rawStreams.slice(0, 2) : [];
 
-  for (let i = 0; i < (rawStreams || []).length; i++) {
-    const src = rawStreams[i];
+  for (let i = 0; i < streamsToProbe.length; i++) {
+    const src = streamsToProbe[i];
     if (!src || typeof src.url !== "string" || !isSafePublicHttpUrl(src.url)) {
       probeStatuses.push("invalid_url");
       continue;
@@ -768,7 +768,7 @@ async function handleExtract(request, url, env, ctx, cors) {
     };
 
     const firstResult = await fetchViaRelay(preferredServer);
-    if (!firstResult?.ok) {
+    if (!firstResult?.ok && (preferredServer || !Array.isArray(firstResult?.servers) || firstResult.servers.length === 0)) {
       const errBody = {
         ok: false,
         error: firstResult?.error || "Relay extraction failed",
@@ -781,45 +781,61 @@ async function handleExtract(request, url, env, ctx, cors) {
 
     servers = Array.isArray(firstResult.servers) ? firstResult.servers : [];
     const initialServer = (firstResult.server || preferredServer || "").trim();
-    const initialStreams = Array.isArray(firstResult.streams) ? firstResult.streams : [];
-    const firstFormatted = await formatPlayableSources(initialStreams, exp, env);
-    diagnostics.push({
-      server: initialServer || preferredServer || "default",
-      rawCount: initialStreams.length,
-      probeStatuses: firstFormatted.probeStatuses,
-    });
-    playable = firstFormatted.playable;
-    if (playable.length > 0) {
-      chosenServer = initialServer;
+
+    if (firstResult?.ok) {
+      const initialStreams = Array.isArray(firstResult.streams) ? firstResult.streams : [];
+      const firstFormatted = await formatPlayableSources(initialStreams, exp, env);
+      diagnostics.push({
+        server: initialServer || preferredServer || "default",
+        rawCount: initialStreams.length,
+        probeStatuses: firstFormatted.probeStatuses,
+      });
+      playable = firstFormatted.playable;
+      if (playable.length > 0) {
+        chosenServer = initialServer;
+      }
+    } else {
+      diagnostics.push({
+        server: initialServer || "default",
+        rawCount: 0,
+        probeStatuses: [firstResult?.status ?? "relay_error"],
+      });
     }
 
-    if (playable.length === 0 && !preferredServer && Array.isArray(servers)) {
-      const triedLower = initialServer.toLowerCase();
-      for (const srv of servers) {
-        const srvId = (srv?.id || "").trim();
-        if (!srvId || srvId.toLowerCase() === triedLower) continue;
+    if (playable.length === 0 && !preferredServer) {
+      const fallbackServerIds = buildFallbackServerIds(servers, initialServer);
+      for (const srvId of fallbackServerIds) {
+        try {
+          const srvResult = await fetchViaRelay(srvId);
+          if (!srvResult?.ok) {
+            diagnostics.push({
+              server: srvId,
+              rawCount: 0,
+              probeStatuses: [srvResult?.status ?? "relay_error"],
+            });
+            continue;
+          }
 
-        const srvResult = await fetchViaRelay(srvId);
-        if (!srvResult?.ok) {
+          const srvStreams = Array.isArray(srvResult.streams) ? srvResult.streams : [];
+          const srvFormatted = await formatPlayableSources(srvStreams, exp, env);
+          const resolvedSrvId = (srvResult.server || srvId).trim();
+          diagnostics.push({
+            server: resolvedSrvId,
+            rawCount: srvStreams.length,
+            probeStatuses: srvFormatted.probeStatuses,
+          });
+          playable = srvFormatted.playable;
+          if (playable.length > 0) {
+            chosenServer = resolvedSrvId;
+            break;
+          }
+        } catch {
           diagnostics.push({
             server: srvId,
             rawCount: 0,
-            probeStatuses: [srvResult?.status ?? "relay_error"],
+            probeStatuses: ["error"],
           });
           continue;
-        }
-
-        const srvStreams = Array.isArray(srvResult.streams) ? srvResult.streams : [];
-        const srvFormatted = await formatPlayableSources(srvStreams, exp, env);
-        diagnostics.push({
-          server: (srvResult.server || srvId).trim(),
-          rawCount: srvStreams.length,
-          probeStatuses: srvFormatted.probeStatuses,
-        });
-        playable = srvFormatted.playable;
-        if (playable.length > 0) {
-          chosenServer = (srvResult.server || srvId).trim();
-          break;
         }
       }
     }
@@ -872,13 +888,15 @@ async function handleExtract(request, url, env, ctx, cors) {
       if (playable.length > 0) chosenServer = initProvider;
     }
 
-    if (playable.length === 0 && token && servers.length > 0) {
-      const orderedServers = preferredServer
-        ? servers.filter((s) => (s?.id || "").toLowerCase() === preferredServer)
-        : servers.filter((s) => (s?.id || "").toLowerCase() !== initProvider.toLowerCase());
+    if (playable.length === 0 && token) {
+      const orderedServerIds = preferredServer
+        ? servers
+            .filter((s) => (s?.id || "").toLowerCase() === preferredServer)
+            .map((s) => (s.id || "").trim())
+            .filter(Boolean)
+        : buildFallbackServerIds(servers, initProvider);
 
-      for (const srv of orderedServers) {
-        const srvId = (srv?.id || "").trim();
+      for (const srvId of orderedServerIds) {
         if (!srvId) continue;
 
         const qs = new URLSearchParams({
